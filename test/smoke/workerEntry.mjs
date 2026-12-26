@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { memoryDatabase } from '../helpers/loadFunction.js';
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
+import { addFileToIndex } from '../../functions/utils/indexManager.js';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 
 // Drive the generated Worker entry with the production loader: real routes,
@@ -54,6 +57,41 @@ const asset = await call('/css/app.css');
 assert.equal(asset.headers.get('Content-Type'), 'text/css');
 assert.equal(asset.headers.get('Cache-Control'), 'public, max-age=3600');
 assert.equal(await asset.text(), 'body { color: red; }');
+// A verified pin injects CDN config into SPA index.html while leaving static assets and disabled/local requests untouched.
+const build = { schemaVersion: 1, packageName: 'cloudflare-imgbed', version: '2.7.9',
+    commit: 'a'.repeat(40), buildId: 'a'.repeat(20), packageVersion: '2.7.9-commit.g' + 'a'.repeat(20),
+    dirty: false, frontendDistSha256: 'b'.repeat(64) };
+const spaHtml = '<!doctype html><html><head><!--__SANYUE_ASSET_CDN_START__--><script defer src="/js/app.js"></script><!--__SANYUE_ASSET_CDN_END__--></head><body><div id="app"></div></body></html>';
+let cdnEnabled = true;
+let provider;
+env.img_url = { get: async () => JSON.stringify({ assetCdnEnabled: cdnEnabled, assetCdnPin: { build }, assetCdnProvider: provider }) };
+env.ASSETS = { fetch: async input => {
+    const pathname = new URL(input.url ?? input).pathname;
+    if (pathname === '/.sanyue-build.json') return Response.json(build);
+    if (pathname === '/' || pathname === '/dashboard') {
+        return new Response(spaHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: '"spa-v1"' } });
+    }
+    return new Response('local asset', { headers: { 'Content-Type': 'application/javascript' } });
+} };
+const spa = await call('/dashboard');
+assert.equal(spa.status, 200);
+assert.equal(spa.headers.get('Cache-Control'), 'no-store');
+assert.equal(spa.headers.get('ETag'), null);
+assert.ok((await spa.text()).includes(`window.__SANYUE_ASSET_CDN__={"base":"https://cdn.jsdelivr.net/npm/cloudflare-imgbed@${build.packageVersion}/frontend-dist","images":true};`));
+const localBypass = await call('/?local=1');
+assert.equal(localBypass.headers.get('ETag'), '"spa-v1"');
+assert.equal(await localBypass.text(), spaHtml);
+const staticJs = await call('/js/app.js?private=1');
+assert.equal(staticJs.status, 200);
+assert.equal(await staticJs.text(), 'local asset');
+provider = 'zstatic';
+const zstaticSpa = await call('/');
+assert.ok((await zstaticSpa.text()).includes(`window.__SANYUE_ASSET_CDN__={"base":"https://s4.zstatic.net/npm/cloudflare-imgbed@${build.packageVersion}/frontend-dist","images":false};`));
+cdnEnabled = false;
+const disabledSpa = await call('/');
+assert.equal(disabledSpa.headers.get('ETag'), '"spa-v1"');
+assert.equal(await disabledSpa.text(), spaHtml);
+delete env.img_url;
 delete env.ASSETS;
 
 // Permanent file: cached publicly, then given an expiry, then due
@@ -90,5 +128,27 @@ await worker.scheduled({}, env, { waitUntil: promise => tasks.push(promise) });
 await Promise.all(tasks);
 assert.equal(objects.has('old.png'), false);
 assert.equal(await sqlite.prepare('SELECT id FROM files WHERE id = ?').bind('old.png').first(), null);
+
+// A single trigger cleans expired objects and publishes the resulting KV index.
+const kv = memoryDatabase();
+const kvEnv = { img_url: kv, img_r2: env.img_r2 };
+const store = getDatabase(kvEnv);
+const old = { Channel: 'CloudflareR2', TimeStamp: 1, ExpiresAt: Date.now() - HOUR };
+await store.put('expired.png', '', { metadata: old });
+objects.set('expired.png', 'x');
+await store.index.rebuild();
+await kv.put('photo.jpg', '', { metadata: { TimeStamp: 2 } });
+await addFileToIndex({ env: kvEnv }, 'photo.jpg', { TimeStamp: 2 });
+const scheduled = () => {
+    const pending = [];
+    worker.scheduled({}, kvEnv, { waitUntil: promise => pending.push(promise) });
+    return Promise.all(pending);
+};
+await scheduled();
+assert.equal(objects.has('expired.png'), false);
+const manifest = JSON.parse(await kv.get('manage@index@meta'));
+assert.equal(manifest.totalCount, 1);
+assert.equal(JSON.parse(await kv.get(manifest.keys[0]))[0].id, 'photo.jpg');
+assert.equal(Object.keys(manifest.applied).length, 2);
 
 console.log('Worker entry passed: response headers, cache check, ETag revalidation and scheduled cleanup');
