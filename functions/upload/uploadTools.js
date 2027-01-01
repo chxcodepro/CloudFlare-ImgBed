@@ -1,7 +1,7 @@
 import { hfBucketAsS3 } from '../utils/storage/storageRouting.js';
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../utils/purgeCache";
-import { addFileToIndex } from "../utils/indexManager.js";
+import { fileSaves } from '../utils/database/fileChanges.js';
 import { getDatabase } from '../utils/databaseAdapter.js';
 import { fileDatabaseOperation } from '../utils/database/errors.js';
 import { resolveFileExt } from '../utils/mimeTypes.js';
@@ -27,8 +27,10 @@ export function createResponse(body, options = {}) {
     });
 }
 
-export function saveUploadRecord(db, fileId, metadata, value = '') {
-    return fileDatabaseOperation('DATABASE_WRITE', () => db.put(fileId, value, { metadata }));
+export async function saveUploadRecord(db, fileId, metadata, value = '') {
+    const changes = fileSaves(db);
+    await fileDatabaseOperation('DATABASE_WRITE', () => changes.save(fileId, value, metadata));
+    return changes;
 }
 
 export function uploadDatabaseError(error) {
@@ -378,14 +380,14 @@ export async function moderateContent(env, url) {
 }
 
 // 清除CDN缓存
-export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
+export async function purgeCDNCache(env, fileId, url, normalizedFolder) {
     if (env.dev_mode === 'true') {
         return;
     }
 
     // 清除CDN缓存
     try {
-        await purgeCFCache(env, cdnUrl);
+        await purgeCFCache(env, url.origin, fileId);
     } catch (error) {
         console.error('Failed to clear CDN cache:', error);
     }
@@ -395,16 +397,15 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
     await purgePublicFileListCache(url.origin, normalizedFolder);
 }
 
-// 结束上传：清除缓存，维护索引
-export async function endUpload(context, fileId, metadata) {
+// 站内审核可能再次更新标签，在审核结束后同步最终元数据。
+export async function endUpload(context, fileId, metadata, changes) {
     const { env, url } = context;
 
-    await addFileToIndex(context, fileId, metadata);
+    await changes.flush();
 
     // 清除CDN缓存
-    const cdnUrl = `https://${url.hostname}/file/${fileId}`;
     const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
-    await purgeCDNCache(env, cdnUrl, url, normalizedFolder);
+    await purgeCDNCache(env, fileId, url, normalizedFolder);
 
     // 上传成功后在后台生成标签和图片描述。
     await analyzeUploadedImage(context, fileId, metadata);

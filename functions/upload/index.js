@@ -72,7 +72,9 @@ async function handleUpload(context) {
 
     // 上传入口只读取一次正文，部署端可按运行时提供兼容解析器。
     try {
-        context.formdata = await (data?.parseUploadForm ? data.parseUploadForm(request) : request.formData());
+        const form = await (data?.parseUploadForm ? data.parseUploadForm(request) : request.formData());
+        if (form instanceof Response) return form;
+        context.formdata = form;
     } catch {
         return createResponse('Error: Invalid upload form', { status: 400 });
     }
@@ -253,11 +255,11 @@ async function processFileUpload(context) {
 async function finishUpload(context, fullId, metadata, returnLink, reviewViaSite = false) {
     const { env, url } = context;
     const db = getDatabase(env);
-    await saveUploadRecord(db, fullId, metadata);
+    const changes = await saveUploadRecord(db, fullId, metadata);
     if (reviewViaSite) {
         const savedAt = Date.now();
         const moderateUrl = `https://${url.hostname}/file/${fullId}`;
-        await purgeCDNCache(env, moderateUrl, url);
+        await purgeCDNCache(env, fullId, url);
         const label = await moderateContent(env, moderateUrl);
         if (label !== metadata.Label) {
             const updated = await fileDatabaseOperation('DATABASE_LABEL', () =>
@@ -266,7 +268,7 @@ async function finishUpload(context, fullId, metadata, returnLink, reviewViaSite
             metadata.Label = label;
         }
     }
-    context.waitUntil(endUpload(context, fullId, metadata));
+    context.waitUntil(endUpload(context, fullId, metadata, changes));
     return buildUploadResponse(context, returnLink);
 }
 
@@ -529,7 +531,7 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
         return createResponse(`Error: File size exceeds Discord limit (${limitMB}MB), please use another channel`, { status: 413 });
     }
 
-    const discordAPI = new DiscordAPI(discordChannel.botToken);
+    const discordAPI = new DiscordAPI(discordChannel.botToken, discordChannel.proxyUrl);
 
     try {
         // 上传文件到 Discord
@@ -549,12 +551,7 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
         // 注意：不存储 DiscordAttachmentUrl，因为 Discord 附件 URL 会在约24小时后过期
         // 读取时会通过 API 获取新的 URL
 
-        // 图像审查（使用 Discord CDN URL 或代理 URL）
-        let moderateUrl = fileInfo.url;
-        if (discordChannel.proxyUrl) {
-            moderateUrl = fileInfo.url.replace('https://cdn.discordapp.com', `https://${discordChannel.proxyUrl}`);
-        }
-        metadata.Label = await moderateContent(env, moderateUrl);
+        metadata.Label = await moderateContent(env, fileInfo.url);
 
         return finishUpload(context, fullId, metadata, returnLink);
     } catch (error) {
