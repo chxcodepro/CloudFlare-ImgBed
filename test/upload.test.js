@@ -4,6 +4,7 @@ import { File } from 'node:buffer';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import * as responses from '../functions/utils/apiResponse.js';
 import { png } from './helpers/files.js';
+import { sqliteDatabase } from './helpers/database.js';
 
 describe('upload', () => {
     let db, tools, mocks, storage, waits;
@@ -67,6 +68,11 @@ describe('upload', () => {
         };
     }
 
+    // 分块处理函数直接接收上传入口已解析的表单。
+    function chunkContext(url, formdata) {
+        return { ...context(url), formdata };
+    }
+
     it('requires upload permission before parsing a file or writing to storage', async () => {
         const route = await loadFunction('functions/upload/index.js', {
             ...mocks,
@@ -75,7 +81,9 @@ describe('upload', () => {
                 return false;
             },
         });
-        const response = await route.onRequest(context('https://test/upload?uploadChannel=cfr2'));
+        const ctx = context('https://test/upload?uploadChannel=cfr2');
+        ctx.data = { parseUploadForm: () => assert.fail('Read the body before authentication') };
+        const response = await route.onRequest(ctx);
         assert.equal(response.status, 401);
         assert.equal(response.headers.get('Cache-Control'), 'no-store');
         assert.equal(db.records.size, 0);
@@ -181,6 +189,60 @@ describe('upload', () => {
         assert.equal(finished, true);
     });
 
+    for (const stage of ['initial', 'review', 'unchanged', 'updated']) {
+        it('does not repeat a private HF upload when saving metadata: ' + stage, async () => {
+            const { db: adapter, sqlite } = await sqliteDatabase();
+            let uploads = 0;
+            let inserts = 0;
+            let updates = 0;
+            const prepare = sqlite.prepare.bind(sqlite);
+            sqlite.prepare = sql => {
+                if (sql.includes('INSERT OR REPLACE INTO files')) {
+                    inserts++;
+                    if (stage === 'initial') throw new Error('D1_ERROR: database unavailable');
+                }
+                if (sql.includes('UPDATE files SET label')) {
+                    updates++;
+                    if (stage === 'review') throw new Error('D1_ERROR: exceeded daily rows written limit');
+                }
+                return prepare(sql);
+            };
+            const route = await loadFunction('functions/upload/index.js', {
+                ...mocks,
+                getDatabase: () => adapter,
+                fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: true } } }),
+                purgeCDNCache: async () => {},
+                moderateContent: async () => stage === 'unchanged' ? 'None' : 'everyone',
+                HuggingFaceAPI: class {
+                    async uploadFile() { uploads++; return { success: true }; }
+                },
+            });
+            try {
+                const form = new FormData();
+                form.append('file', new File([png()], 'test.png'));
+                const response = await route.onRequest(context('https://test/upload?uploadChannel=huggingface&uploadNameType=origin&autoRetry=true', form));
+                const body = await response.json();
+                assert.equal(uploads, 1);
+                assert.equal(inserts, 1);
+                assert.equal(updates, ['initial', 'unchanged'].includes(stage) ? 0 : 1);
+                const record = await adapter.getWithMetadata('test.png');
+                if (stage === 'initial' || stage === 'review') {
+                    assert.equal(response.status, 500);
+                    assert.equal(body.operation, stage === 'initial' ? 'DATABASE_WRITE' : 'DATABASE_LABEL');
+                    assert.equal(body.code, stage === 'initial' ? 'DATABASE_WRITE' : 'D1_WRITE_LIMIT');
+                    assert.equal(body.retryable, false);
+                    assert.equal(record?.metadata.Label, stage === 'initial' ? undefined : 'None');
+                } else {
+                    assert.equal(body[0].src, '/file/test.png');
+                    assert.equal(record.metadata.Label, stage === 'updated' ? 'everyone' : 'None');
+                    assert.equal(sqlite.db.prepare('SELECT label FROM files').get().label, record.metadata.Label);
+                }
+            } finally {
+                sqlite.db.close();
+            }
+        });
+    }
+
     for (const channel of ['cfr2', 's3', 'webdav']) {
         for (const [type, expected] of [['application/octet-stream; charset=binary', 'image/png'], ['application/pdf; name=Test', 'application/pdf; name=test']]) {
             it(`stores consistent metadata and upstream headers for ${channel}: ${type}`, async () => {
@@ -268,22 +330,19 @@ describe('upload', () => {
         const form = new FormData();
         form.set('originalFileName', 'file.exe');
         form.set('totalChunks', '1');
-        const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+        const ctx = chunkContext('https://test/upload?uploadChannel=cfr2', form);
         const restricted = { fileFormat: { enabled: true, mode: 'whitelist', extensions: ['png'] } };
         ctx.uploadConfig = restricted;
         assert.equal((await chunk.initializeChunkedUpload(ctx)).status, 400);
         assert.equal(db.records.size, 0);
         ctx.uploadConfig = await mocks.fetchUploadConfig();
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         const { uploadId } = await (await chunk.initializeChunkedUpload(ctx)).json();
         const saved = structuredClone([...db.records]);
         ctx.uploadConfig = restricted;
         form.set('uploadId', uploadId);
         form.set('chunkIndex', '0');
         form.set('file', new File([png()], 'part.png', { type: 'image/png' }));
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         assert.equal((await (await chunk.handleChunkUpload(ctx)).json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         assert.equal((await (await merge.handleChunkMerge(ctx)).json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
         assert.deepEqual([...db.records], saved);
         assert.deepEqual(storage, {});
@@ -331,16 +390,12 @@ describe('upload', () => {
             const expiresAt = Date.now() + 3600000;
             mocks.resolveUploadExpiry = async () => ({ expiresAt });
             mocks.fetchPageConfig = async () => ({ config: [{ id: 'urlPrefix', value: 'https://cdn.test/' }] });
-            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks, {
-                // The existing route leaves its timeout scheduled after a successful
-                // upload. Do not keep the test process alive for that timeout.
-                setTimeout: (...args) => setTimeout(...args).unref(),
-            });
+            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
             const form = new FormData();
             form.set('originalFileName', 'photo.png');
             form.set('originalFileType', fileType);
             form.set('totalChunks', '1');
-            const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
+            const uploadContext = chunkContext(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
             uploadContext.uploadConfig = await mocks.fetchUploadConfig();
             if (channel === 'huggingface') {
                 const hf = uploadContext.uploadConfig.huggingface;
@@ -368,7 +423,7 @@ describe('upload', () => {
             partForm.set('uploadId', uploadId);
             partForm.set('chunkIndex', '0');
             partForm.set('file', new File([png()], 'part'));
-            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: partForm });
+            uploadContext.formdata = partForm;
             const uploaded = await chunk.handleChunkUpload(uploadContext);
             assert.equal(uploaded.status, 200);
             assert.equal(storage.contentType, expected);
@@ -382,7 +437,7 @@ describe('upload', () => {
             mergeForm.set('totalChunks', '1');
             mergeForm.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
             // No MIME in merge request: reuse the type stored in the session.
-            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: mergeForm });
+            uploadContext.formdata = mergeForm;
             uploadContext.securityConfig.upload.recordUploadIp = false;
             const merged = await merge.handleChunkMerge(uploadContext);
             assert.equal(merged.status, 200, await merged.clone().text());
@@ -405,17 +460,85 @@ describe('upload', () => {
         });
     }
 
+    it('reuses the multipart upload when KV retries a failed first part and checks a delayed listing', async () => {
+        const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
+        const adapter = mocks.getDatabase();
+        const ctx = context('https://test/upload?uploadChannel=cfr2', new FormData());
+        ctx.uploadConfig = await mocks.fetchUploadConfig();
+        ctx.env.img_r2.createMultipartUpload = () => assert.fail('first part must reuse the upload');
+        const metadata = {
+            uploadId: 'retry', totalChunks: 2, originalFileName: 'file.zip',
+            originalFileType: 'application/zip', uploadChannel: 'cfr2',
+        };
+        await adapter.put('multipart_retry', JSON.stringify({ uploadId: 'existing', key: 'file.zip' }));
+        await adapter.putUploadChunk('chunk_retry_000', new ArrayBuffer(4), { ...metadata, chunkIndex: 0, status: 'failed' });
+        const chunks = await chunk.listUploadChunks(adapter, 'retry', 2);
+        await adapter.putUploadChunk('chunk_retry_001', '', {
+            ...metadata, chunkIndex: 1, status: 'completed', uploadResult: { partNumber: 2, size: 1 },
+        });
+        await chunk.retryFailedChunks(ctx, adapter, chunks, 'retry', 2);
+        assert.equal(chunks.length, 2);
+        assert.ok(chunks.every(part => part.status === 'completed'));
+        assert.equal(chunks[0].uploadResult.multipartUploadId, 'existing');
+        assert.equal(chunks[1].uploadResult.partNumber, 2);
+    });
+
+    it('merges 256 Bucket parts in a bounded number of D1 queries and only removes this upload', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            mocks.getDatabase = () => db;
+            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
+            const merge = await loadFunction('functions/upload/chunkMerge.js', { ...mocks, ...chunk });
+            const uploadId = 'upload_example';
+            const session = {
+                uploadId, totalChunks: 256, originalFileName: 'asset.zip', uploadChannel: 'huggingface',
+                channelName: 'bucket', expiresAt: Date.now() + 60000,
+            };
+            await db.put(`upload_session_${uploadId}`, JSON.stringify(session));
+            await db.put(`multipart_${uploadId}`, JSON.stringify({ key: 'asset.zip', uploadId: 'local' }));
+            await db.put(`chunk_${uploadId}_other_000`, 'keep');
+            for (let i = 0; i < session.totalChunks; i++) {
+                await db.putUploadChunk(`chunk_${uploadId}_${String(i).padStart(3, '0')}`, '', {
+                    uploadId, chunkIndex: i, status: 'completed',
+                    uploadResult: { etag: 'etag', partNumber: i + 1, size: 16 * 1024 * 1024 },
+                });
+            }
+            const form = new FormData();
+            form.set('originalFileName', session.originalFileName);
+            form.set('uploadId', uploadId);
+            form.set('totalChunks', String(session.totalChunks));
+            const ctx = chunkContext('https://test/upload?uploadChannel=huggingface', form);
+            ctx.uploadConfig = { huggingface: { channels: [{ name: 'bucket', storageType: 'bucket', repo: 'owner/photos' }] } };
+            const prepare = sqlite.prepare.bind(sqlite);
+            let queries = 0;
+            sqlite.prepare = sql => {
+                queries++;
+                return prepare(sql);
+            };
+            const response = await merge.handleChunkMerge(ctx);
+            assert.equal(response.status, 200, await response.clone().text());
+            assert.ok(queries <= 10, `Merge used ${queries} queries`);
+            assert.equal((await db.getFile('asset.zip')).metadata.FileSizeBytes, 4 * 1024 ** 3);
+            assert.equal(await db.get(`chunk_${uploadId}_other_000`), 'keep');
+            assert.equal((await db.list({ prefix: `chunk_${uploadId}_` })).keys.length, 1);
+            assert.equal(await db.get(`multipart_${uploadId}`), null);
+            assert.equal(await db.get(`upload_session_${uploadId}`), null);
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
     it('accepts absent MIME at chunk initialization and keeps required filename validation', async () => {
         const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks);
         const form = new FormData();
         form.set('originalFileName', 'photo.png');
         form.set('totalChunks', '1');
-        const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+        const ctx = chunkContext('https://test/upload?uploadChannel=cfr2', form);
         const initialized = await chunk.initializeChunkedUpload(ctx);
         const { uploadId } = await initialized.json();
         assert.equal(JSON.parse(await db.get(`upload_session_${uploadId}`)).originalFileType, 'image/png');
         form.delete('originalFileName');
-        assert.equal((await chunk.initializeChunkedUpload(context('https://test/upload', form))).status, 400);
+        assert.equal((await chunk.initializeChunkedUpload(chunkContext('https://test/upload', form))).status, 400);
     });
 
     it('normalizes HuggingFace direct-upload naming and committed metadata', async () => {

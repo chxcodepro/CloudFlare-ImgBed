@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   regression:
-    name: Regression checks (Node 22)
+    name: Regression checks (Node 24)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -30,7 +30,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: '22'
+          node-version: '24'
           cache: npm
 
       - name: Install dependencies
@@ -44,6 +44,9 @@ jobs:
 
       - name: Check server module imports
         run: npm run test:server
+
+      - name: Check EdgeOne deployment
+        run: npm run test:edgeone
 
       - name: Build Pages Functions
         run: npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build
@@ -59,7 +62,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: '^22.14.0'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Install the same npm CLI as publication

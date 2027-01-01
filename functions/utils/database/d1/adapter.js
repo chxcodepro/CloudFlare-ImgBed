@@ -25,11 +25,20 @@ export class D1Database {
     }
 
     type = 'd1';
+    storesChunkData = false;
     deleteBatchSize = 10;
 
     // 分块可能超过单行大小限制，文件表只记录上传状态。
     putUploadChunk(key, data, metadata) {
         return this.put(key, '', { metadata });
+    }
+
+    async deleteUploadChunks(keys) {
+        // 按完整键名批量删除，避免匹配到同前缀的文件或其他上传会话。
+        for (let i = 0; i < keys.length; i += 500) {
+            await this.#db.prepare('DELETE FROM files WHERE id IN (SELECT value FROM json_each(?))')
+                .bind(JSON.stringify(keys.slice(i, i + 500))).run();
+        }
     }
 
     queryFiles(options) {
@@ -104,6 +113,15 @@ export class D1Database {
         ).run();
     }
 
+    // 审核期间文件可能被替换或编辑。只写回当前上传的审核结果，避免重建整行及其他索引。
+    async updateUploadLabel(fileId, metadata, label) {
+        const result = await this.#db.prepare(`
+            UPDATE files SET label = ?, metadata = json_set(metadata, '$.Label', ?)
+            WHERE id = ? AND timestamp = ? AND label = ?
+        `).bind(label, label, fileId, metadata.TimeStamp, metadata.Label).run();
+        return result.meta.changes > 0;
+    }
+
     async getFile(fileId) {
         const row = await this.#db.prepare('SELECT value, metadata FROM files WHERE id = ?').bind(fileId).first();
         return row ? { value: row.value, metadata: JSON.parse(row.metadata || '{}') } : null;
@@ -111,6 +129,13 @@ export class D1Database {
 
     deleteFile(fileId) {
         return this.#db.prepare('DELETE FROM files WHERE id = ?').bind(fileId).run();
+    }
+
+    async deleteFileIfUnchanged(fileId, record) {
+        const result = await this.#db.prepare(
+            'DELETE FROM files WHERE id = ? AND value IS ? AND json(metadata) = json(?)'
+        ).bind(fileId, record.value, JSON.stringify(record.metadata)).run();
+        return result.meta.changes > 0;
     }
 
     // 一次更新路径和元数据，目标主键已存在时保留两边的记录。
